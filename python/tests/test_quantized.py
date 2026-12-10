@@ -1029,6 +1029,186 @@ class TestQuantized(mlx_tests.MLXTestCase):
                 self.assertLess(rel_err(out, x @ w_hat.swapaxes(-1, -2)), 3e-2)
 
     @unittest.skipIf(not mx.metal.is_available(), "requires Metal")
+    def test_fp4_block_loader(self):
+        if mx.default_device() == mx.cpu:
+            self.skipTest("Covers GPU kernels only")
+        mx.random.seed(0)
+
+        def rel_err(got, expected):
+            d = mx.abs(got.astype(mx.float32) - expected.astype(mx.float32))
+            denom = mx.maximum(
+                mx.abs(expected.astype(mx.float32)).max(), mx.array(1e-6)
+            )
+            return (d.max() / denom).item()
+
+        # Exercises both QuantizedBlockLoader::load_values and Fp4HalfLoader:
+        # - 32x32 tiles (qmm_t, qmm_n, gather_qmm_t, gather_qmm_n) pin n_reads == 4;
+        #   64x64 gather_qmm_rhs tiles pin n_reads == 8.
+        # - float32 pins dst_ld = 36 (or 68), so dst_ld % 8 != 0 (scalar
+        #   threadgroup stores); bf16/f16 hit dst_ld = 40 (uint4 stores).
+        # - (N=48, K=64) and (N=80, K=96) cover load_unsafe and load_safe.
+        modes = [("nvfp4", 16, False), ("nvfp4", 16, True), ("mxfp4", 32, False)]
+        dtypes = [mx.float32, mx.bfloat16, mx.float16]
+
+        shapes = (
+            (20, 48, 64),
+            (37, 80, 96),
+            (40, 64, 64),
+            (37, 33, 48),
+            (40, 32, 16),
+        )
+        ran_mxfp4 = 0
+        for (mode, group_size, use_gs), dtype in product(modes, dtypes):
+            tol = 1e-5 if dtype == mx.float32 else 1.5e-2
+            for M, N, K in shapes:
+                for transpose in (True, False):
+                    if (K if transpose else N) % group_size != 0:
+                        continue
+                    if mode == "mxfp4":
+                        ran_mxfp4 += 1
+                    with self.subTest(
+                        op="qmm",
+                        mode=mode,
+                        gs=use_gs,
+                        dtype=dtype,
+                        M=M,
+                        N=N,
+                        K=K,
+                        transpose=transpose,
+                    ):
+                        w_shape = (N, K) if transpose else (K, N)
+                        w = (mx.random.normal(w_shape) / K**0.5).astype(dtype)
+                        gs = mx.max(mx.abs(w)).astype(mx.float32) if use_gs else None
+                        w_q, scales = mx.quantize(w, mode=mode, global_scale=gs)
+                        w_hat = mx.dequantize(
+                            w_q, scales, mode=mode, dtype=dtype, global_scale=gs
+                        )
+                        x = (mx.random.normal((2, M, K)) / K**0.5).astype(dtype)
+                        out = mx.quantized_matmul(
+                            x,
+                            w_q,
+                            scales,
+                            transpose=transpose,
+                            mode=mode,
+                            global_scale=gs,
+                        )
+                        expected = x @ (w_hat.T if transpose else w_hat)
+                        self.assertLess(rel_err(out, expected), tol)
+
+                E = 4
+                for sorted_indices, transpose in product((True, False), (True, False)):
+                    if (K if transpose else N) % group_size != 0:
+                        continue
+                    # global_scale on gather_qmm supports transpose=True
+                    if use_gs and not transpose:
+                        continue
+                    with self.subTest(
+                        op="gather_qmm",
+                        mode=mode,
+                        gs=use_gs,
+                        dtype=dtype,
+                        M=M,
+                        N=N,
+                        K=K,
+                        sorted=sorted_indices,
+                        transpose=transpose,
+                    ):
+                        w_shape = (E, N, K) if transpose else (E, K, N)
+                        w = (mx.random.normal(w_shape) / K**0.5).astype(dtype)
+                        if use_gs:
+                            gs = mx.max(mx.abs(w), axis=(-2, -1)).astype(mx.float32)
+                            pairs = [
+                                mx.quantize(w[e], mode=mode, global_scale=gs[e])
+                                for e in range(E)
+                            ]
+                            w_q = mx.stack([p[0] for p in pairs])
+                            scales = mx.stack([p[1] for p in pairs])
+                            w_hat = mx.stack(
+                                [
+                                    mx.dequantize(
+                                        w_q[e],
+                                        scales[e],
+                                        mode=mode,
+                                        dtype=dtype,
+                                        global_scale=gs[e],
+                                    )
+                                    for e in range(E)
+                                ]
+                            )
+                        else:
+                            gs = None
+                            w_q, scales = mx.quantize(w, mode=mode)
+                            w_hat = mx.dequantize(w_q, scales, mode=mode, dtype=dtype)
+                        if sorted_indices:
+                            rhs = mx.sort(
+                                mx.random.randint(0, E, shape=(M,), dtype=mx.uint32)
+                            )
+                            x = (mx.random.normal((M, 1, K)) / K**0.5).astype(dtype)
+                            w_sel = (
+                                w_hat[rhs].swapaxes(-1, -2) if transpose else w_hat[rhs]
+                            )
+                        else:
+                            # Use M_mat >= 37 per batch index so GatherQMM
+                            # dispatches fp_gather_qmm_t / fp_gather_qmm_n.
+                            m_mat = max(M, 37)
+                            rhs = mx.random.randint(0, E, shape=(E,), dtype=mx.uint32)
+                            x = (mx.random.normal((E, m_mat, K)) / K**0.5).astype(dtype)
+                            w_sel = (
+                                w_hat[rhs].swapaxes(-1, -2) if transpose else w_hat[rhs]
+                            )
+                        out = mx.gather_qmm(
+                            x,
+                            w_q,
+                            scales,
+                            rhs_indices=rhs,
+                            transpose=transpose,
+                            mode=mode,
+                            sorted_indices=sorted_indices,
+                            global_scale=gs,
+                        )
+                        expected = x @ w_sel
+                        self.assertLess(rel_err(out, expected), tol)
+        self.assertGreater(ran_mxfp4, 0)
+
+        # Regression 1: partial-K (K=16 < BK=32) load_safe must guard
+        # src_tile_dim.x so OOB cols do not read adjacent 0x7F NaN scales.
+        w_q_nan = mx.zeros((2, 2), dtype=mx.uint32)
+        sc_nan = mx.array([[0x38], [0x7F]], dtype=mx.uint8)
+        x_nan = mx.ones((40, 16), dtype=mx.float32)
+        out_nan = mx.quantized_matmul(
+            x_nan, w_q_nan, sc_nan, transpose=True, mode="nvfp4"
+        )
+        self.assertFalse(mx.any(mx.isnan(out_nan[:, 0])).item())
+        self.assertTrue(mx.allclose(out_nan[:, 0], mx.zeros((40,))).item())
+
+        # Regression 2: mxfp4 float16 with e8m0 = 143 (2^16 = 65536.0) and
+        # zero FP4 nibbles must multiply in float32 (no 0.0h * Inf = NaN).
+        w_q_mx = mx.full((4, 32, 4), 0x00000001, dtype=mx.uint32)
+        sc_mx = mx.full((4, 32, 1), 143, dtype=mx.uint8)
+        x_mx = mx.full((20, 1, 32), 1e-4, dtype=mx.float16)
+        rhs_mx = mx.array([e for e in range(4) for _ in range(5)], dtype=mx.uint32)
+        y_unsorted = mx.gather_qmm(
+            x_mx,
+            w_q_mx,
+            sc_mx,
+            rhs_indices=rhs_mx,
+            transpose=True,
+            mode="mxfp4",
+            sorted_indices=False,
+        )
+        y_sorted = mx.gather_qmm(
+            x_mx,
+            w_q_mx,
+            sc_mx,
+            rhs_indices=rhs_mx,
+            transpose=True,
+            mode="mxfp4",
+            sorted_indices=True,
+        )
+        self.assertFalse(mx.any(mx.isnan(y_sorted)).item())
+        self.assertTrue(mx.allclose(y_sorted, y_unsorted, rtol=1e-2, atol=1e-2).item())
+
+    @unittest.skipIf(not mx.metal.is_available(), "requires Metal")
     def test_fp_qmm_few_rows(self):
         if mx.default_device() == mx.cpu:
             self.skipTest("Covers GPU kernels only")

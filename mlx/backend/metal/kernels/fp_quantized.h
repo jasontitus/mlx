@@ -145,6 +145,22 @@ inline void dequantize(uint8_t w, float scale, threadgroup U* w_local) {
   }
 }
 
+METAL_FUNC void unpack_fp4_x8(
+    uint q,
+    thread half2& v0,
+    thread half2& v1,
+    thread half2& v2,
+    thread half2& v3) {
+  v0 = as_type<half2>(((q & 0x00070007u) << 9) | ((q & 0x00080008u) << 12)) *
+      half2(16384.0h);
+  v1 = as_type<half2>(((q & 0x00700070u) << 5) | ((q & 0x00800080u) << 8)) *
+      half2(16384.0h);
+  v2 = as_type<half2>(((q & 0x07000700u) << 1) | ((q & 0x08000800u) << 4)) *
+      half2(16384.0h);
+  v3 = as_type<half2>(((q & 0x70007000u) >> 3) | (q & 0x80008000u)) *
+      half2(16384.0h);
+}
+
 template <
     typename T,
     short BROWS,
@@ -165,6 +181,13 @@ struct QuantizedBlockLoader {
 
   MLX_MTL_CONST bool partial_cols = group_size % BCOLS != 0;
 
+  static_assert(
+      BCOLS % pack_factor == 0,
+      "Block columns must be divisible by the pack factor.");
+  static_assert(
+      (BCOLS_PACKED * BROWS < tgp_size) ||
+          ((BCOLS_PACKED * BROWS) % tgp_size == 0),
+      "Packed block elements must divide evenly across the threadgroup.");
   static_assert(
       (n_reads * pack_factor) <= group_size,
       "The number of reads per thread must be less than the group size.");
@@ -208,16 +231,59 @@ struct QuantizedBlockLoader {
             scales_ + bi * src_ld / group_size +
             (bj * pack_factor) / group_size) {}
 
+  void load_values(float scale) const thread {
+    if constexpr (
+        bits == 4 && (n_reads % 4 == 0) && (BCOLS_PACKED % 4 == 0) &&
+        (group_size % 8 == 0)) {
+      constexpr short n_words = n_reads / 4;
+      const device uint* src_u32 = reinterpret_cast<const device uint*>(src);
+      for (short i = 0; i < n_words; i++) {
+        half2 v0, v1, v2, v3;
+        unpack_fp4_x8(src_u32[i], v0, v1, v2, v3);
+        float w0 = float(v0.x) * scale;
+        float w1 = float(v1.x) * scale;
+        float w2 = float(v2.x) * scale;
+        float w3 = float(v3.x) * scale;
+        float w4 = float(v0.y) * scale;
+        float w5 = float(v1.y) * scale;
+        float w6 = float(v2.y) * scale;
+        float w7 = float(v3.y) * scale;
+        if constexpr (sizeof(T) == 2 && (dst_ld % 8 == 0)) {
+          ushort2 p0 = ushort2(as_type<ushort>(T(w0)), as_type<ushort>(T(w1)));
+          ushort2 p1 = ushort2(as_type<ushort>(T(w2)), as_type<ushort>(T(w3)));
+          ushort2 p2 = ushort2(as_type<ushort>(T(w4)), as_type<ushort>(T(w5)));
+          ushort2 p3 = ushort2(as_type<ushort>(T(w6)), as_type<ushort>(T(w7)));
+          *(threadgroup uint4*)(dst + 8 * i) = uint4(
+              as_type<uint>(p0),
+              as_type<uint>(p1),
+              as_type<uint>(p2),
+              as_type<uint>(p3));
+        } else {
+          dst[8 * i + 0] = T(w0);
+          dst[8 * i + 1] = T(w1);
+          dst[8 * i + 2] = T(w2);
+          dst[8 * i + 3] = T(w3);
+          dst[8 * i + 4] = T(w4);
+          dst[8 * i + 5] = T(w5);
+          dst[8 * i + 6] = T(w6);
+          dst[8 * i + 7] = T(w7);
+        }
+      }
+    } else {
+      for (int i = 0; i < n_reads; i++) {
+        dequantize<T, bits>(
+            src[i * bytes_per_pack], scale, dst + i * pack_factor);
+      }
+    }
+  }
+
   void load_unsafe() const thread {
     if (BCOLS_PACKED * BROWS < tgp_size && bi >= BROWS) {
       return;
     }
 
-    float scale = float(dequantize_scale<T, group_size>(*scales));
-    for (int i = 0; i < n_reads; i++) {
-      dequantize<T, bits>(
-          src[i * bytes_per_pack], scale, dst + i * pack_factor);
-    }
+    float scale = dequantize_scale<float, group_size>(*scales);
+    load_values(scale);
   }
 
   void load_safe(short2 src_tile_dim) const thread {
@@ -225,18 +291,23 @@ struct QuantizedBlockLoader {
       return;
     }
 
-    if (bi >= src_tile_dim.y) {
-      for (int i = 0; i < n_reads * pack_factor; i++) {
-        dst[i] = T(0);
+    if (bi >= src_tile_dim.y || bj * pack_factor >= src_tile_dim.x) {
+      if constexpr (
+          bits == 4 && (n_reads % 4 == 0) && sizeof(T) == 2 &&
+          (dst_ld % 8 == 0)) {
+        for (short i = 0; i < n_reads / 4; i++) {
+          *(threadgroup uint4*)(dst + 8 * i) = uint4(0);
+        }
+      } else {
+        for (int i = 0; i < n_reads * pack_factor; i++) {
+          dst[i] = T(0);
+        }
       }
       return;
     }
 
-    float scale = float(dequantize_scale<T, group_size>(*scales));
-    for (int i = 0; i < n_reads; i++) {
-      dequantize<T, bits>(
-          src[i * bytes_per_pack], scale, dst + i * pack_factor);
-    }
+    float scale = dequantize_scale<float, group_size>(*scales);
+    load_values(scale);
   }
 
   void next() thread {
@@ -268,9 +339,19 @@ struct Fp4HalfLoader {
   MLX_MTL_CONST short n_reads = (BCOLS_PACKED * BROWS) / tgp_size;
   MLX_MTL_CONST short n_words = n_reads / 4;
 
+  static_assert(BCOLS % 2 == 0, "Block columns must be even");
+  static_assert(
+      (BCOLS_PACKED * BROWS) % tgp_size == 0,
+      "Packed block elements must divide evenly across the threadgroup");
+  static_assert(
+      dst_ld % 8 == 0,
+      "uint4 threadgroup stores require dst_ld % 8 == 0");
   static_assert(
       n_reads == 4 || n_reads == 8,
       "Each thread reads one or two words of one group");
+  static_assert(
+      2 * n_reads <= group_size && group_size % (2 * n_reads) == 0,
+      "The group size must be a multiple of the elements read per thread");
   static_assert(BCOLS % group_size == 0, "The block holds whole groups");
 
   const int src_ld;
@@ -298,18 +379,12 @@ struct Fp4HalfLoader {
   void load_unsafe() const thread {
     const half2 s = half2(dequantize_scale<half, group_size>(*scales));
     for (short i = 0; i < n_words; i++) {
-      const uint q = ((const device uint*)src)[i];
-      half2 v0 =
-          as_type<half2>(((q & 0x00070007) << 9) | ((q & 0x00080008) << 12));
-      half2 v1 =
-          as_type<half2>(((q & 0x00700070) << 5) | ((q & 0x00800080) << 8));
-      half2 v2 =
-          as_type<half2>(((q & 0x07000700) << 1) | ((q & 0x08000800) << 4));
-      half2 v3 = as_type<half2>(((q & 0x70007000) >> 3) | (q & 0x80008000));
-      v0 = (v0 * half2(16384.0h)) * s;
-      v1 = (v1 * half2(16384.0h)) * s;
-      v2 = (v2 * half2(16384.0h)) * s;
-      v3 = (v3 * half2(16384.0h)) * s;
+      half2 v0, v1, v2, v3;
+      unpack_fp4_x8(((const device uint*)src)[i], v0, v1, v2, v3);
+      v0 *= s;
+      v1 *= s;
+      v2 *= s;
+      v3 *= s;
       *(threadgroup uint4*)(dst + 8 * i) = uint4(
           as_type<uint>(half2(v0.x, v1.x)),
           as_type<uint>(half2(v2.x, v3.x)),
@@ -334,12 +409,14 @@ struct Fp4HalfLoader {
   }
 };
 
-// Use Fp4HalfLoader when dequantizing fp4 into half. Also use it for
-// dequantizing nvfp4 into bfloat16, which has no loss.
+// Use Fp4HalfLoader for nvfp4 (`group_size == 16`, e4m3 scales) into half or
+// bfloat16, which is lossless. mxfp4 (`group_size == 32`, e8m0 2^+-127 scales)
+// uses QuantizedBlockLoader::load_values so e8m0 >= 2^16 multiplies in float32
+// before narrowing to half rather than overflowing half(scale) to Inf.
 template <typename T, int group_size, int bits>
 inline constexpr bool use_fp4_half_loader() {
-  return (metal::is_same_v<T, half> && bits == 4) ||
-      (metal::is_same_v<T, bfloat16_t> && bits == 4 && group_size == 16);
+  return (metal::is_same_v<T, half> || metal::is_same_v<T, bfloat16_t>) &&
+      bits == 4 && group_size == 16;
 }
 
 template <typename T, int group_size, int bits, int D>
@@ -1896,8 +1973,8 @@ template <
   using TW =
       metal::conditional_t<use_fp4_half_loader<T, group_size, bits>(), half, T>;
 
-  threadgroup T Xs[BM * BK_padded];
-  threadgroup TW Ws[BN * BK_padded];
+  alignas(16) threadgroup T Xs[BM * BK_padded];
+  alignas(16) threadgroup TW Ws[BN * BK_padded];
 
   if (batched) {
     adjust_matrix_offsets(
@@ -1977,8 +2054,8 @@ template <
   constexpr int BK_padded = (BK + 16 / sizeof(T));
   constexpr int BN_padded = (BN + 16 / sizeof(T));
 
-  threadgroup T Xs[BM * BK_padded];
-  threadgroup T Ws[BK * BN_padded];
+  alignas(16) threadgroup T Xs[BM * BK_padded];
+  alignas(16) threadgroup T Ws[BK * BN_padded];
 
   if (batched) {
     adjust_matrix_offsets(
@@ -2234,9 +2311,11 @@ template <
   (void)lid;
 
   constexpr int BK_padded = (BK + 16 / sizeof(T));
+  using TW =
+      metal::conditional_t<use_fp4_half_loader<T, group_size, bits>(), half, T>;
 
-  threadgroup T Xs[BM * BK_padded];
-  threadgroup T Ws[BN * BK_padded];
+  alignas(16) threadgroup T Xs[BM * BK_padded];
+  alignas(16) threadgroup TW Ws[BN * BK_padded];
 
   adjust_matrix_offsets<has_global_scale>(
       x,
@@ -2319,8 +2398,8 @@ template <
   using TW =
       metal::conditional_t<use_fp4_half_loader<T, group_size, bits>(), half, T>;
 
-  threadgroup T Xs[BM * BK_padded];
-  threadgroup TW Ws[BN * BK_padded];
+  alignas(16) threadgroup T Xs[BM * BK_padded];
+  alignas(16) threadgroup TW Ws[BN * BK_padded];
 
   const int k_start = tid.z * k_partition_size;
   x += k_start;
@@ -2398,8 +2477,8 @@ template <
   constexpr int BK_padded = (BK + 16 / sizeof(T));
   constexpr int BN_padded = (BN + 16 / sizeof(T));
 
-  threadgroup T Xs[BM * BK_padded];
-  threadgroup T Ws[BK * BN_padded];
+  alignas(16) threadgroup T Xs[BM * BK_padded];
+  alignas(16) threadgroup T Ws[BK * BN_padded];
 
   adjust_matrix_offsets<has_global_scale>(
       x,
@@ -2483,18 +2562,25 @@ template <
       transpose ? BK_padded : BN_padded>;
   using loader_x_t =
       mlx::steel::BlockLoader<T, BM, BK, BK_padded, 1, WM * WN * SIMD_SIZE>;
-  using loader_w_t = QuantizedBlockLoader<
-      T,
-      transpose ? BN : BK,
-      transpose ? BK : BN,
-      transpose ? BK_padded : BN_padded,
-      transpose,
-      WM * WN * SIMD_SIZE,
-      group_size,
-      bits>;
+  using TW = metal::conditional_t<
+      transpose && use_fp4_half_loader<T, group_size, bits>(),
+      half,
+      T>;
+  using loader_w_t = metal::conditional_t<
+      transpose && use_fp4_half_loader<T, group_size, bits>(),
+      Fp4HalfLoader<BN, BK, BK_padded, WM * WN * SIMD_SIZE, group_size>,
+      QuantizedBlockLoader<
+          T,
+          transpose ? BN : BK,
+          transpose ? BK : BN,
+          transpose ? BK_padded : BN_padded,
+          transpose,
+          WM * WN * SIMD_SIZE,
+          group_size,
+          bits>>;
 
-  threadgroup T Xs[BM * BK_padded];
-  threadgroup T Ws[transpose ? BN * BK_padded : BK * BN_padded];
+  alignas(16) threadgroup T Xs[BM * BK_padded];
+  alignas(16) threadgroup TW Ws[transpose ? BN * BK_padded : BK * BN_padded];
 
   // Compute the block
   const int K_w = K * bytes_per_pack / pack_factor;

@@ -3,10 +3,15 @@
 #include <metal_simdgroup>
 #include <metal_stdlib>
 
-template <typename T, typename mma_t, typename loader_a_t, typename loader_b_t>
+template <
+    typename T,
+    typename TW,
+    typename mma_t,
+    typename loader_a_t,
+    typename loader_b_t>
 METAL_FUNC void gemm_loop_aligned(
     threadgroup T* As,
-    threadgroup T* Bs,
+    threadgroup TW* Bs,
     thread mma_t& mma_op,
     thread loader_a_t& loader_a,
     thread loader_b_t& loader_b,
@@ -34,12 +39,13 @@ template <
     bool cols_aligned,
     bool transpose,
     typename T,
+    typename TW,
     typename mma_t,
     typename loader_a_t,
     typename loader_b_t>
 METAL_FUNC void gemm_loop_unaligned(
     threadgroup T* As,
-    threadgroup T* Bs,
+    threadgroup TW* Bs,
     thread mma_t& mma_op,
     thread loader_a_t& loader_a,
     thread loader_b_t& loader_b,
@@ -74,10 +80,15 @@ METAL_FUNC void gemm_loop_unaligned(
   }
 }
 
-template <typename T, typename mma_t, typename loader_a_t, typename loader_b_t>
+template <
+    typename T,
+    typename TW,
+    typename mma_t,
+    typename loader_a_t,
+    typename loader_b_t>
 METAL_FUNC void gemm_loop_finalize(
     threadgroup T* As,
-    threadgroup T* Bs,
+    threadgroup TW* Bs,
     thread mma_t& mma_op,
     thread loader_a_t& loader_a,
     thread loader_b_t& loader_b,
